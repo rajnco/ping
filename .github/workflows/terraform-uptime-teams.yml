@@ -1,0 +1,114 @@
+name: Terraform Cloud uptime - Teams
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check monitored websites
+        id: ping
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          failed_sites=()
+          for url in http://app.terraform.io http://yahoo.com; do
+            if status=$(curl \
+              --location \
+              --max-time 20 \
+              --retry 2 \
+              --retry-delay 3 \
+              --retry-connrefused \
+              --silent \
+              --show-error \
+              --output /dev/null \
+              --write-out '%{http_code}' \
+              "$url"); then
+              if [[ "$status" =~ ^2[0-9]{2}$ ]]; then
+                echo "$url responded with HTTP $status"
+              else
+                echo "::error::$url responded with HTTP $status"
+                failed_sites+=("$url (HTTP $status)")
+              fi
+            else
+              echo "::error::Request to $url failed (HTTP ${status:-unknown})"
+              failed_sites+=("$url (HTTP ${status:-unknown})")
+            fi
+          done
+
+          if (( ${#failed_sites[@]} > 0 )); then
+            failed_sites_output=$(printf '%s, ' "${failed_sites[@]}")
+            failed_sites_output=${failed_sites_output%, }
+            echo "failed_sites=$failed_sites_output" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Send Teams alert
+        if: ${{ failure() && steps.ping.outcome == 'failure' }}
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          FAILED_SITES: ${{ steps.ping.outputs.failed_sites }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from urllib.request import Request, urlopen
+
+          webhook_url = os.environ["TEAMS_WEBHOOK_URL"]
+          if not webhook_url:
+              raise RuntimeError("Set the TEAMS_WEBHOOK_URL repository secret.")
+
+          payload = {
+              "type": "message",
+              "attachments": [
+                  {
+                      "contentType": "application/vnd.microsoft.card.adaptive",
+                      "contentUrl": None,
+                      "content": {
+                          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                          "type": "AdaptiveCard",
+                          "version": "1.2",
+                          "body": [
+                              {
+                                  "type": "TextBlock",
+                                  "text": "Website uptime alert",
+                                  "weight": "Bolder",
+                                  "size": "Medium",
+                              },
+                              {
+                                  "type": "TextBlock",
+                                  "text": f"The scheduled checks failed for: {os.environ['FAILED_SITES']}",
+                                  "wrap": True,
+                              },
+                          ],
+                          "actions": [
+                              {
+                                  "type": "Action.OpenUrl",
+                                  "title": "View workflow run",
+                                  "url": os.environ["WORKFLOW_RUN_URL"],
+                              }
+                          ],
+                      },
+                  }
+              ],
+          }
+          request = Request(
+              webhook_url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urlopen(request, timeout=20) as response:
+              if not 200 <= response.status < 300:
+                  raise RuntimeError(f"Teams webhook returned HTTP {response.status}.")
+          PY
